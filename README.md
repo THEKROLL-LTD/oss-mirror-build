@@ -14,36 +14,34 @@ Each night (03:00 UTC by default), the pipeline in your fork:
 2. Clones the upstream source at that tag
 3. Applies your Dockerfile override if present — this is how you rebase onto distroless or any hardened base
 4. Generates a diff-review artifact: commit log and full patch between the last built tag and the new one
-4a. **(override only)** Diffs the upstream Dockerfile path(s) — configurable via `UPSTREAM_DOCKERFILE_PATHS` — between the last reviewed tag and the new one. If anything changed, files an `override-review` issue and blocks the build until a human closes it. Catches silent drift between your `Dockerfile.override` and a restructured upstream Dockerfile that Trivy can't detect (new apt packages, renamed COPY paths, restructured build stages).
-5. Runs a [Trivy](https://github.com/aquasecurity/trivy) **filesystem scan** of the cloned source, reading every language-layer lockfile (`mix.lock`, `package-lock.json`, `requirements.txt`, `Gemfile.lock`, `Cargo.lock`, `go.sum`, …)
+4a. **(override only)** Diffs the upstream Dockerfile path(s) in `UPSTREAM_DOCKERFILE_PATHS`; if anything changed, files an `override-review` issue and blocks until a human closes it. Catches silent drift Trivy can't see — new apt packages, renamed COPY paths, restructured build stages.
+5. Runs a [Trivy](https://github.com/aquasecurity/trivy) **filesystem scan** of the cloned source, reading every language-layer lockfile (`mix.lock`, `package-lock.json`, `go.sum`, …)
 6. Builds the container image once, loaded locally
 7. Runs a Trivy **image scan**, producing a SARIF report for the Security tab and a CycloneDX SBOM as a build artifact
 8. If either scan finds a `CRITICAL` or `HIGH` vulnerability with an available fix: blocks the push, opens a single issue covering both scans, retains all artifacts
 9. If clean: pushes to your GHCR namespace and opens a pull request with the new digest pinned in `image-pin.yml`
 
-Why two scans: an image scan only sees what survives the build. For Go and Rust binaries that's enough — every dep is in the binary's BuildInfo. For Elixir, Python, Ruby, Node and similar runtimes the lockfiles are build-stage-only and the runtime image is just compiled bytecode, so the language-layer CVE landscape is invisible to an image-only scan. The fs scan closes that gap.
+Why both an fs and an image scan: the image scan only sees what survives the build — enough for Go/Rust (every dep is in the binary's BuildInfo), but for Elixir/Python/Ruby/Node the lockfiles are build-stage-only and the runtime image is just compiled bytecode. The fs scan catches those language-layer CVEs.
 
 On merge of the PR, your GitOps system (Flux, ArgoCD, or anything that pins `image-pin.yml`) rolls out the new digest.
 
 ## Issues and PRs the workflow opens
 
-Everything the maintainer ever has to act on shows up in one of four places: a pull request or one of three issue types. The bot owns the lifecycle — it opens, updates, and closes them automatically. You only act when an issue is in front of you.
+Everything you act on is a PR or one of two issue types. The bot opens, updates, and closes them; you only step in when one is in front of you.
 
 | Surface | When it appears | Label(s) | What you do | Auto-close |
 |---|---|---|---|---|
 | **Pull request** on `mirror-build/<tag>` | Successful build: scan clean, image pushed to GHCR | `mirror-build` | Review the diff (upstream changes between last and new tag), merge to roll out the digest. | n/a — closed by your merge |
-| **Issue: `CVE found: …`** | Build-time scan found `CRITICAL`/`HIGH` with available fix; image was **not pushed** | `security`, `cve`, `blocked` | Decide: wait for upstream, add a documented `.trivyignore` waiver, or roll a Dockerfile-override patch. The build stays blocked until the next clean scan. | Closes itself when a later run scans clean for the same tag (`block-resolved`) |
-| **Issue: `New CVE detected in deployed image …`** | Nightly rescan of the previously-published image found a new finding (CVE database advanced after the build) | `security`, `cve`, `rescan` | Information only — the image is unchanged. Decide whether to wait for upstream or trigger an override+rebuild via `workflow_dispatch`. | Closes itself when the next rescan is clean (`rescan-resolved`) |
+| **Issue: `CVE tracking: <upstream> @ <tag>`** | A `CRITICAL`/`HIGH` with an available fix is found — at build time (push **blocked**) or by a later rescan (image unchanged, **info only**). One issue per tag, fed by both. | `cve`, `security` | Wait for upstream, add a documented `.trivyignore` waiver, or patch the override | Closes when a later scan of that tag is clean |
 | **Issue: `Override review required: …`** | Upstream changed one of the Dockerfile paths in `UPSTREAM_DOCKERFILE_PATHS` since you last reviewed; build is **blocked** | `override-review`, `blocked` | Read the diff in the issue, decide whether `dockerfiles/Dockerfile.override` needs updating. **Closing this issue IS your approval** — the build is unblocked on the next `workflow_dispatch`. | n/a — you close it manually; closing is the unblock |
 
-A few non-obvious lifecycle properties:
+Lifecycle, briefly:
 
-- **All issues are idempotent per tag.** Re-running the same workflow against the same tag never spams duplicates. The bot finds the existing issue by hidden marker, updates body if findings shifted, posts a diff comment, and otherwise stays silent.
-- **Closing a CVE issue does NOT clear the underlying CVE.** It's treated as triage ("I've seen this finding-set"). If you close one and tomorrow's scan surfaces *different* CVEs against the same tag, the issue is **automatically reopened** with a comment listing what was added/cleared. If the next scan is bit-for-bit identical, the close is honored — no nagging.
-- **The `override-review` issue is the only one where closing is meaningful by itself.** Closing it tells the bot "the override still matches the new upstream, proceed." There is no automated reopen for override-reviews — re-flagging requires another upstream Dockerfile change.
-- **First run on a fresh fork** files no diff (no prior tag exists), and the rescan job skips silently (no `.last-built-tag` yet). From the second successful build onward, both kick in.
+- **Idempotent per tag.** Re-running against the same tag never duplicates issues — the bot finds the existing one by hidden marker, updates the body only if findings shifted, otherwise stays silent.
+- **Closing a CVE issue is triage, not a fix.** If a later scan of the same tag surfaces *different* CVEs it reopens automatically (with an added/cleared comment); an identical finding-set keeps the close.
+- **`override-review` is the only issue where closing alone acts** — it tells the bot the override still matches upstream, unblocking the next `workflow_dispatch`. No auto-reopen; another upstream Dockerfile change re-flags it.
 
-If you only do one thing: **subscribe to `cve` and `override-review` labels in your fork's notification settings.** Those two cover every case where the build is blocked and waiting on you.
+If you do one thing: watch the `cve` and `override-review` labels — they cover every case where the build is blocked on you.
 
 ## Quickstart
 
@@ -182,13 +180,20 @@ Whether or not the build path ends with a push, the same evidence bundle is reta
 
 On a successful build the image is also pushed to `ghcr.io/<your-org>/<image>:<tag>` and `ghcr.io/<your-org>/<image>@sha256:<digest>`. The PR body contains: digest, Dockerfile source (`override` or `upstream`), scan summary, links to artifacts.
 
-## How the rescan job works
+## Build vs rescan
 
-The build-time scan only sees what existed when the image was built. If a new CVE is published tomorrow against a dependency in yesterday's image, the main job won't notice until the next upstream release bumps the affected dependency. The `rescan-last-build` job closes that gap — it runs on the nightly schedule (parallel to the main build), pulls the image recorded in `.last-built-tag`, rescans it against the current Trivy database, and files a `rescan`-labeled issue if anything new shows up.
+Same workflow, two independent jobs answering two different questions:
 
-The image itself is never modified by this job — this is information, not remediation. The decision *"wait for upstream"* vs. *"patch via Dockerfile override and rebuild"* stays human. The `rescan` issue auto-closes the moment a later rescan comes back clean (typically when upstream ships the fix).
+| | **Build** (`build-scan-push`) | **Rescan** (`rescan-last-build`) |
+|---|---|---|
+| Question | Is a *new* image clean enough to publish? | Has the *already-published* image aged into new CVEs? |
+| Scans | freshly cloned source (fs) + freshly built image | the image in `.last-built-tag`, pulled from GHCR |
+| Runs | on a new upstream tag (or `workflow_dispatch`) | nightly, every schedule |
+| Effect | can block the push, fail, open a PR | only files/updates an issue — never builds or pushes |
 
-If your GHCR package is private, link the mirror repository explicitly in the package settings, otherwise the rescan job will fail with a 403 on image pull.
+An image is immutable, but the Trivy database grows daily. The build gates what you publish; the rescan re-checks what you already shipped against today's advisories. Acting on a rescan finding (wait for upstream vs. patch the override and rebuild) stays human.
+
+If your GHCR package is private, link the mirror repo in the package settings or the rescan job 403s on pull.
 
 ## Configuration reference
 
